@@ -1,5 +1,6 @@
 #!python3
 
+import os
 import requests
 import threading
 import utils
@@ -94,12 +95,21 @@ def init_operator_state(operator, max) -> FCState:
     )  # type:ignore
 
 
-def make_math_question(state):
-    n1 = random.randint(0, state.max)
-    n2 = random.randint(0, state.max)
+def pick_numbers(operation: str, max: int) -> tuple[int, int]:
+    n1 = random.randint(0, max)
+    n2 = random.randint(0, max)
+    if operation == "/":
+        # Start from the answer, so it is a whole number and never divides by 0
+        divisor = n2 or 1
+        return n1 * divisor, divisor
     # swap n1 and n2 if n2 is bigger than n1
     if n2 > n1:
         n1, n2 = n2, n1
+    return n1, n2
+
+
+def make_math_question(state):
+    n1, n2 = pick_numbers(state.operator, state.max)
     state.current_question = f"  {n1} {state.operator} {n2}"
     state.n1, state.n2 = n1, n2
     state.time_user_started_question = datetime.now()
@@ -111,7 +121,13 @@ def make_math_question(state):
     make_header(state, extra)
 
 
-def persist_question_attempt(attempt: LogQuestionAttempt):
+def persist_question_attempt(attempt: LogQuestionAttempt) -> None:
+    # The server only accepts attempts that carry the shared token
+    token = os.environ.get("MATHFLASH_TOKEN")
+    if not token:
+        ic("MATHFLASH_TOKEN is not set, not saving the attempt")
+        return
+
     # hard code for now
     server = "https://idvorkin--mathflash-fastapi-app.modal.run"  # prod
     # server = "https://idvorkin--mathflash-fastapi-app-dev.modal.run" # dev
@@ -127,7 +143,9 @@ def persist_question_attempt(attempt: LogQuestionAttempt):
     )
     # annoying modal can't run pydantic 2.0 not sure which package is in conflict.
     response = requests.post(
-        f"{server}/persist_attempt", json=attempt.model_dump_json()
+        f"{server}/persist_attempt",
+        json=attempt.model_dump(),
+        headers={"Authorization": f"Bearer {token}"},
     )
     ic(server, (attempt.user_answer, response, time.time() - start))
     if response.status_code != 200:
@@ -274,15 +292,14 @@ def make_finished_dialog(state):
 
 def on_submit_answer(state: FCState):
     user_answer = str(state.input_box.value)
-    valid_answer_attempt = user_answer.isdigit()
+    valid_answer_attempt = user_answer.isdecimal()
     if not valid_answer_attempt:
         # Just clear invalid user input
         state.input_box.value = ""
         return
 
-    is_answer_correct = int(user_answer) == utils.safe_eval(
-        state.current_question.strip()
-    )
+    right_answer = utils.calculate(state.n1, state.operator, state.n2)
+    is_answer_correct = int(user_answer) == right_answer
 
     state.questions_complete += 1
     state.toast_start = datetime.now()
@@ -302,7 +319,7 @@ def on_submit_answer(state: FCState):
             a=state.n1,
             b=state.n2,
             operation=state.operator,
-            right_answer=7,
+            right_answer=right_answer,
             user_answer=int(state.input_box.value),
             correct=is_answer_correct,
             duration_in_milliseconds=int(duration.total_seconds() * 1_000),
