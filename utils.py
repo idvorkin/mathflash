@@ -1,29 +1,16 @@
-import ast
+import operator
+
+# Division questions are always built to divide evenly, so // is exact
+_operations = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.floordiv,
+}
 
 
-# Thank you stack overflow
-def safe_eval(s):
-    whitelist = (
-        ast.Expression,
-        ast.Call,
-        ast.Name,
-        ast.Load,
-        ast.BinOp,
-        ast.UnaryOp,
-        ast.operator,
-        ast.unaryop,
-        ast.cmpop,
-        ast.Num,
-    )
-    tree = ast.parse(s, mode="eval")
-    safe_dict = {}
-    valid = all(isinstance(node, whitelist) for node in ast.walk(tree))
-    if valid:
-        result = eval(
-            compile(tree, filename="", mode="eval"), {"__builtins__": None}, safe_dict
-        )
-        return result
-    return 0
+def calculate(a: int, operation: str, b: int) -> int:
+    return _operations[operation](a, b)
 
 
 operator_to_english = {

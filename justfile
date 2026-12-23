@@ -16,7 +16,7 @@ serve:
 
 # Fetch user stats
 stats:
-    curl https://idvorkin--mathflash-fastapi-app.modal.run/attempts > user_stats.csv
+    curl --fail -H "Authorization: Bearer $MATHFLASH_TOKEN" https://idvorkin--mathflash-fastapi-app.modal.run/attempts > user_stats.csv
 
 # Open the local server (addition with max number 15)
 open-add:
