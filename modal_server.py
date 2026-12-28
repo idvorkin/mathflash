@@ -1,9 +1,13 @@
 #!python3
 from icecream import ic
-from modal import Image, App, forward, Function, Dict, asgi_app
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from modal import Image, App, forward, Function, Dict, Secret, asgi_app
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, PlainTextResponse
+import csv
 import datetime
+import hmac
+import html
+import io
 import requests
 from flashcards import LogQuestionAttempt
 import main
@@ -11,6 +15,7 @@ import os
 import time
 import random
 import socket
+from urllib.parse import quote
 
 # setup modal app state
 image = (
@@ -24,6 +29,9 @@ state = Dict.from_name(f"{app.name}-default-dict", create_if_missing=True)
 question_attempts = Dict.from_name(
     f"{app.name}-question_attemps-dict", create_if_missing=True
 )
+# Holds MATHFLASH_TOKEN, shared by the game (which saves attempts) and the server.
+# Create it once, before deploying: see the README.
+token_secret = Secret.from_name("mathflash-token")
 
 
 class KEY:
@@ -35,14 +43,22 @@ class KEY:
 web_app = FastAPI()
 
 
-@app.function()
+def require_token(authorization: str = Header(default="")) -> None:
+    token = os.environ.get("MATHFLASH_TOKEN", "")
+    expected = f"Bearer {token}"
+    # No token configured means nobody gets in, rather than everybody
+    if not token or not hmac.compare_digest(authorization.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Missing or wrong token")
+
+
+@app.function(secrets=[token_secret])
 @asgi_app()
 def fastapi_app():
     return web_app
 
 
 @app.function()
-@web_app.post("/persist_attempt")
+@web_app.post("/persist_attempt", dependencies=[Depends(require_token)])
 async def persist_attempt(attempt: LogQuestionAttempt):
     # for now just write to a modal dict
     key = random.randint(0, 2_000_000_000)
@@ -62,33 +78,52 @@ async def persist_attempt(attempt: LogQuestionAttempt):
 
 
 @app.function()
-@web_app.get("/attempts")
+@web_app.get("/attempts", dependencies=[Depends(require_token)])
 async def get_question_attempts():
-    # for now just write to a modal dict
-    # create a csv from question_attempts
-    csv = "time,user,a,b,operation,right_answer,user_answer,correct,duration,other\n"
+    columns = [
+        "time",
+        "user",
+        "a",
+        "b",
+        "operation",
+        "right_answer",
+        "user_answer",
+        "correct",
+        "duration",
+        "other",
+    ]
+    out = io.StringIO()
+    writer = csv.DictWriter(out, columns, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
 
     # sort items by time before returning
-    items = list(question_attempts.items())
-    items.sort(key=lambda x: x[1]["time"])
-    for _, attempt in items:
-        csv += f"{attempt['time']},{attempt['user']},{attempt['a']},{attempt['b']},{attempt['operation']},{attempt['right_answer']},{attempt['user_answer']},{attempt['correct']},{attempt['duration']},{attempt['other']}\n"
-    return HTMLResponse(csv)
+    writer.writerows(sorted(question_attempts.values(), key=lambda x: x["time"]))
+
+    # Plain text, so a browser never treats a saved value as HTML
+    return PlainTextResponse(
+        out.getvalue(), headers={"X-Content-Type-Options": "nosniff"}
+    )
 
 
 class Config:
     REFRESH_TIMEOUT = 1  # seconds
+    SERVER_START_TIMEOUT = 60  # seconds
 
 
 @app.function()
 @web_app.get("/{full_path:path}")
-async def get_redirect_to_mathflash(request: Request, full_path: str):
+def get_redirect_to_mathflash(full_path: str):
+    # A plain def: this waits for the server, which would block an async handler
     server_url = state.get(KEY.server_url, None)
-    is_up = is_website_up(server_url)
-    if not is_up:
-        start_server_and_wait_for_it_to_be_up()
+    if not is_website_up(server_url):
+        server_url = start_server_and_wait_for_it_to_be_up()
+    if server_url is None:
+        return HTMLResponse(
+            "<h1>Math Flash did not start. Please reload to try again.</h1>",
+            status_code=503,
+        )
 
-    url = f"{server_url}/{full_path}"
+    url = html.escape(f"{server_url}/{quote(full_path)}")
     html_page = f"""
 <!DOCTYPE html>
 <html lang="en">
@@ -141,7 +176,7 @@ async def get_redirect_to_mathflash(request: Request, full_path: str):
     return HTMLResponse(html_page)
 
 
-@app.function(concurrency_limit=1, timeout=300)
+@app.function(concurrency_limit=1, timeout=300, secrets=[token_secret])
 def run_mathflash_on_modal():
     ic("called at", datetime.datetime.now())
     port = 8887  # tell hyperdiv to bind to a port (doesn't matter which)
@@ -165,7 +200,8 @@ def run_mathflash_on_modal():
         main.run(port=port)
 
 
-def start_server_and_wait_for_it_to_be_up():
+def start_server_and_wait_for_it_to_be_up() -> str | None:
+    """Returns the new server's address, or None if it did not come up in time."""
     print("Server is not running, starting it now ...")
     state[KEY.server_url] = ""  # type:ignore - clear cached server as we're creating a new one
     mathflash_server = Function.lookup(app.name, "run_mathflash_on_modal")  # type:ignore
@@ -173,15 +209,16 @@ def start_server_and_wait_for_it_to_be_up():
     ret = mathflash_server.spawn()  # type: ignore
     ic(ret)
     # now busy wait for the server to start
+    deadline = time.monotonic() + Config.SERVER_START_TIMEOUT
     i = 0
-    while True:
+    while time.monotonic() < deadline:
         i += 1
         print(f"Waiting for server to start [{i}]...")
         server_url = state.get(KEY.server_url, None)
-        is_up = is_website_up(server_url)
-        if is_up:
-            break
+        if is_website_up(server_url):
+            return server_url
         time.sleep(1)
+    return None
 
 
 def is_website_up(url):
